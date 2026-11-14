@@ -170,6 +170,23 @@ function createEventHandler(sessionID, handlers = {}) {
 
     if (data.sessionID && data.sessionID !== sessionID) return null;
 
+    // Some servers emit question events with different type names/shapes.
+    if (typeof type === 'string' && type.includes('question')) {
+      if (type.endsWith('asked') || type === 'question.asked' || type === 'session.question.asked') {
+        const req = (data && (data.id || data.requestID) && (data.questions || data.question)) ? data
+          : (data?.request ?? data?.properties ?? event?.properties ?? null);
+        const normalized = req && (req.id || req.requestID) ? { ...req, id: req.id || req.requestID } : null;
+        if (normalized?.id) handlers.onQuestion?.(normalized);
+        // don't break; other handlers may not need it
+      } else if (type.endsWith('replied') || type === 'question.replied') {
+        const rid = data?.requestID || data?.requestId || data?.id || event?.properties?.requestID;
+        if (rid) handlers.onQuestionDone?.({ requestID: rid, status: 'replied', answers: data?.answers });
+      } else if (type.endsWith('rejected') || type === 'question.rejected') {
+        const rid = data?.requestID || data?.requestId || data?.id || event?.properties?.requestID;
+        if (rid) handlers.onQuestionDone?.({ requestID: rid, status: 'rejected' });
+      }
+    }
+
     switch (type) {
       case 'session.step.started':
         handlers.onMessage?.({
@@ -513,6 +530,89 @@ class OpencodeService {
           variants: (m.variants ?? []).map((v) => v.id),
         };
       });
+  }
+
+  async listQuestions(sessionID) {
+    const paths = ['/question'];
+    if (sessionID) paths.push(`/session/${encodeURIComponent(sessionID)}/question`);
+    let out = [];
+    for (const p of paths) {
+      try {
+        const r = await request(p);
+        const list = Array.isArray(r) ? r : (r?.data ?? r?.questions ?? r?.items ?? []);
+        if (Array.isArray(list)) out = out.concat(list);
+      } catch { /* try next */ }
+    }
+    const byId = new Map();
+    for (const q of out) {
+      if (!q) continue;
+      const id = q.id || q.requestID || q.requestId;
+      const session = q.sessionID || q.sessionId;
+      if (!id) continue;
+      byId.set(id, { ...q, id, sessionID: session || q.sessionID });
+    }
+    return [...byId.values()];
+  }
+
+  async listForms(sessionID) {
+    const paths = [];
+    if (sessionID) paths.push(`/session/${encodeURIComponent(sessionID)}/form`);
+    paths.push('/form');
+    let out = [];
+    for (const p of paths) {
+      try {
+        const r = await request(p);
+        const list = Array.isArray(r) ? r : (r?.data ?? r?.forms ?? []);
+        if (Array.isArray(list)) out = out.concat(list);
+      } catch { /* try next */ }
+    }
+    const byId = new Map();
+    for (const f of out) {
+      if (!f?.id) continue;
+      if (sessionID && f.sessionID && f.sessionID !== sessionID) continue;
+      byId.set(f.id, f);
+    }
+    return [...byId.values()];
+  }
+
+  async replyQuestion(requestID, answers, sessionID) {
+    const attempts = [];
+    if (sessionID) {
+      attempts.push(
+        () => request(`/session/${encodeURIComponent(sessionID)}/question/${encodeURIComponent(requestID)}/reply`, { method: 'POST', body: { answers } }),
+        () => request(`/session/${encodeURIComponent(sessionID)}/question/${encodeURIComponent(requestID)}/reply`, { method: 'POST', body: { answer: answers } }),
+      );
+    }
+    attempts.push(
+      () => request(`/question/${encodeURIComponent(requestID)}/reply`, { method: 'POST', body: { answers } }),
+      () => request(`/question/${encodeURIComponent(requestID)}/reply`, { method: 'POST', body: { answer: answers } }),
+      () => request(`/question/${encodeURIComponent(requestID)}`, { method: 'POST', body: { answers } }),
+    );
+    let lastErr;
+    for (const attempt of attempts) {
+      try { return await attempt(); } catch (e) { lastErr = e; }
+    }
+    throw lastErr;
+  }
+
+  async rejectQuestion(requestID, sessionID) {
+    const attempts = [];
+    if (sessionID) {
+      attempts.push(() => request(`/session/${encodeURIComponent(sessionID)}/question/${encodeURIComponent(requestID)}/reject`, { method: 'POST' }));
+    }
+    attempts.push(() => request(`/question/${encodeURIComponent(requestID)}/reject`, { method: 'POST' }));
+    let lastErr;
+    for (const attempt of attempts) {
+      try { return await attempt(); } catch (e) { lastErr = e; }
+    }
+    throw lastErr;
+  }
+
+  async replyForm(sessionID, formID, answer) {
+    return request(`/session/${encodeURIComponent(sessionID)}/form/${encodeURIComponent(formID)}/reply`, {
+      method: 'POST',
+      body: { answer },
+    });
   }
 
 }

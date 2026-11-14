@@ -207,10 +207,11 @@ function ToolBlock({ inv }) {
     result = content.map(c => c.text ?? JSON.stringify(c)).join('\n');
   }
 
-  const rawInput = input && typeof input === 'object' ? input : null;
+  const rawInput = input && typeof input === 'object' ? input : (typeof input === 'string' ? (() => { try { return JSON.parse(input); } catch { return null; } })() : null);
   const filePath = rawInput?.filePath ?? rawInput?.path;
   const lowerName = toolName.toLowerCase();
   const isEdit = lowerName.includes('edit') || lowerName.includes('write') || lowerName.includes('patch');
+
   let editArgs = null;
   if (isEdit && filePath) {
     if (rawInput.oldString != null || rawInput.newString != null) {
@@ -429,6 +430,105 @@ function MessageInput({ value = '', onValueChange, onSend, disabled, selectedMod
             <button className="send-btn" disabled={disabled || !value.trim()} onClick={submit}>Send ↵</button>
           </div>
         </div>
+      </div>
+    </div>
+  );
+}
+
+function QuestionRequestCard({ request, onReply }) {
+  const questions = Array.isArray(request?.questions) ? request.questions : [];
+  const [answersState, setAnswersState] = useState(() =>
+    questions.map(() => ({ selected: [], custom: '' }))
+  );
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setAnswersState(questions.map(() => ({ selected: [], custom: '' })));
+  }, [request?.id]);
+
+  function toggleOption(qi, label, multiple) {
+    setAnswersState(prev => prev.map((a, i) => {
+      if (i !== qi) return a;
+      if (multiple) {
+        const has = a.selected.includes(label);
+        return { ...a, selected: has ? a.selected.filter(x => x !== label) : [...a.selected, label] };
+      }
+      return { ...a, selected: a.selected[0] === label ? [] : [label], custom: '' };
+    }));
+  }
+
+  function setCustom(qi, value) {
+    setAnswersState(prev => prev.map((a, i) => i === qi ? { ...a, custom: value } : a));
+  }
+
+  function buildAnswers() {
+    return questions.map((q, i) => {
+      const st = answersState[i] || { selected: [], custom: '' };
+      const vals = [...(st.selected || [])];
+      const custom = (st.custom || '').trim();
+      if (custom) vals.push(custom);
+      return vals;
+    });
+  }
+
+  const canSubmit = questions.every((q, i) => {
+    const st = answersState[i] || { selected: [], custom: '' };
+    return (st.selected && st.selected.length) || (st.custom || '').trim() || (Array.isArray(q.options) && q.options.length === 0);
+  });
+
+  async function submit() {
+    if (busy) return;
+    setBusy(true);
+    try { await onReply(request.id, buildAnswers()); } finally { setBusy(false); }
+  }
+
+  if (!questions.length) return null;
+
+  return (
+    <div className="question-req">
+      {questions.map((q, qi) => {
+        const st = answersState[qi] || { selected: [], custom: '' };
+        const opts = Array.isArray(q.options) ? q.options : [];
+        const allowCustom = q.custom !== false;
+        return (
+          <div key={qi} className="question-item">
+            {q.header && <div className="question-header">{q.header}</div>}
+            <div className="question-text">{q.question}</div>
+            {opts.length > 0 && (
+              <div className="question-options">
+                {opts.map((opt, oi) => {
+                  const label = opt.label ?? String(opt);
+                  const selected = st.selected.includes(label);
+                  return (
+                    <button
+                      key={oi}
+                      type="button"
+                      className={`question-opt${selected ? ' selected' : ''}`}
+                      onClick={() => toggleOption(qi, label, !!q.multiple)}
+                    >
+                      <div className="question-opt-label">{label}</div>
+                      {opt.description && <div className="question-opt-desc">{opt.description}</div>}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            {allowCustom && (
+              <textarea
+                className="question-custom"
+                rows={2}
+                placeholder={opts.length ? 'Or type your own answer…' : 'Type your answer…'}
+                value={st.custom}
+                onChange={e => setCustom(qi, e.target.value)}
+              />
+            )}
+          </div>
+        );
+      })}
+      <div className="question-actions">
+        <button type="button" className="question-btn primary" onClick={submit} disabled={busy || !canSubmit}>
+          {busy ? 'Sending…' : 'Submit'}
+        </button>
       </div>
     </div>
   );
@@ -702,6 +802,7 @@ function App() {
   const previewIframeRef = useRef(null);
   const previewConsoleCleanupRef = useRef(null);
   const [drafts, setDrafts] = useState({});
+  const [pendingQuestions, setPendingQuestions] = useState([]);
   const SCRIPTS_RECENT_STORE = 'oc_recent_scripts_v1';
   const [scriptsMenuOpen, setScriptsMenuOpen] = useState(false);
   const [projectScripts, setProjectScripts] = useState([]);
@@ -762,6 +863,13 @@ function App() {
       // onPart — only overwrite text/reasoning parts once they're finalized (time.end exists)
       // always overwrite everything else (tool, step-start, step-finish, etc.)
       (messageID, part) => {
+        if (part?.type === 'tool') {
+          const tname = String(part.tool || '').toLowerCase();
+          const st = typeof part.state === 'string' ? part.state : part.state?.status;
+          if (tname.includes('question') && (st === 'running' || st === 'streaming' || st === 'call')) {
+            void refreshPendingQuestions(curSessId);
+          }
+        }
         setMessages(prev => prev.map(m => {
           if (m.info?.id !== messageID) return m
           const parts = m.parts ?? []
@@ -791,8 +899,74 @@ function App() {
           }
           return [...prev, { info, parts: [] }]
         })
-      }
+      },
+      onQuestion: (req) => {
+        if (!req?.id) return;
+        setPendingQuestions(prev => {
+          const list = Array.isArray(prev) ? prev : [];
+          if (list.some(q => q.id === req.id)) return list.map(q => q.id === req.id ? req : q);
+          return [...list, req];
+        });
+      },
+      onQuestionDone: ({ requestID }) => {
+        if (!requestID) return;
+        setPendingQuestions(prev => (Array.isArray(prev) ? prev : []).filter(q => q.id !== requestID));
+      },
     }
+  }
+
+  function formToQuestionRequest(form) {
+    if (!form || !form.id) return null;
+    const fields = Array.isArray(form.fields) ? form.fields : [];
+    const questions = fields.map(f => {
+      const opts = Array.isArray(f.options) ? f.options.map(o => ({ label: o.label ?? o.value ?? String(o), description: o.description, value: o.value ?? o.label })) : [];
+      const multiple = f.type === 'multiselect' || (typeof f.maxItems === 'number' && f.maxItems > 1) || (typeof f.minItems === 'number' && f.minItems > 1);
+      return {
+        key: f.key,
+        question: f.description || f.title || f.key || 'Question',
+        header: f.title || f.key || 'Question',
+        options: opts,
+        multiple: !!multiple,
+        custom: f.custom !== false,
+        fieldType: f.type,
+      };
+    });
+    return {
+      id: form.id,
+      sessionID: form.sessionID,
+      questions,
+      tool: form.metadata?.tool,
+      _form: { sessionID: form.sessionID, formID: form.id, fields },
+    };
+  }
+
+  const pendingRefreshRef = useRef(null);
+  async function refreshPendingQuestions(sessId = curSessId) {
+    if (!sessId) { setPendingQuestions([]); return []; }
+    if (pendingRefreshRef.current) return pendingRefreshRef.current;
+    const run = (async () => {
+      try {
+        const [qAll, fAll] = await Promise.all([
+          oc.listQuestions(sessId).catch(() => []),
+          oc.listForms(sessId).catch(() => []),
+        ]);
+        const qList = (Array.isArray(qAll) ? qAll : []).filter(q => (q?.sessionID || q?.sessionId) === sessId);
+        const fList = (Array.isArray(fAll) ? fAll : [])
+          .filter(f => (f?.sessionID || f?.sessionId) === sessId)
+          .map(formToQuestionRequest)
+          .filter(Boolean);
+        const byId = new Map();
+        for (const q of qList) byId.set(q.id, q);
+        for (const f of fList) byId.set(f.id, f);
+        const list = [...byId.values()];
+        setPendingQuestions(list);
+        return list;
+      } catch {
+        return [];
+      }
+    })();
+    pendingRefreshRef.current = run;
+    try { return await run; } finally { pendingRefreshRef.current = null; }
   }
 
   async function boot() {
@@ -929,6 +1103,7 @@ function App() {
       const r = await oc.listMessages(sessId);
       const msgs = Array.isArray(r) ? r : [];
       setMessages(msgs);
+      await refreshPendingQuestions(sessId);
       return msgs;
     } catch { setMessages([]); return []; }
   }
@@ -1001,6 +1176,7 @@ function App() {
       setThinking(false);
       setSessionLoading(false);
       setModelLoading(false);
+      setPendingQuestions([]);
       setDiffView({ active: false, files: [], selectedFile: null, loading: false, projectPath: null, selectedFiles: [] });
     }
     await refreshSessions();
@@ -1012,6 +1188,7 @@ function App() {
     setCurSessId(sessId);
     setMessages(null);
     setThinking(false);
+    setPendingQuestions([]);
     setDrawerOpen(false);
     setDiffView(prev => ({ ...prev, active: false }));
     setSessionLoading(true);
@@ -1302,6 +1479,18 @@ async function handleCommitConfirm() {
         delete firstUserMessageForNamingRef.current[sessId];
       }
     } catch {}
+  }
+
+  function buildFormAnswer(fields, answers) {
+    const answerObj = {};
+    (Array.isArray(fields) ? fields : []).forEach((f, i) => {
+      const v = Array.isArray(answers?.[i]) ? answers[i] : [];
+      if (f.type === 'multiselect') answerObj[f.key] = v;
+      else if (f.type === 'boolean') answerObj[f.key] = v[0] === true || v[0] === 'true' || v[0] === 'yes' || v[0] === 'Yes';
+      else if (f.type === 'number' || f.type === 'integer') { const n = Number(v[0]); answerObj[f.key] = Number.isFinite(n) ? n : (v[0] ?? ''); }
+      else answerObj[f.key] = v.length <= 1 ? (v[0] ?? '') : v.join(', ');
+    });
+    return answerObj;
   }
 
   async function doSend(text, model) {
@@ -1752,6 +1941,18 @@ async function handleCommitConfirm() {
     return () => clearInterval(id);
   }, [scriptsMenuOpen, curProj?.path]);
 
+  useEffect(() => {
+    if (!thinking || !curSessId) return;
+    let cancelled = false;
+    const tick = async () => {
+      if (cancelled) return;
+      try { await refreshPendingQuestions(curSessId); } catch {}
+    };
+    tick();
+    const id = setInterval(tick, 1500);
+    return () => { cancelled = true; clearInterval(id); };
+  }, [thinking, curSessId]);
+
   return (
     <>
       <div className={`veil${drawerOpen ? ' open' : ''}`} onClick={() => setDrawerOpen(false)} />
@@ -2040,6 +2241,46 @@ async function handleCommitConfirm() {
               />
             )}
 
+            {curSessId && pendingQuestions.filter(q => q.sessionID === curSessId).length > 0 && (
+              <div className="question-panel">
+                <div className="question-panel-hd">? Input needed</div>
+                {pendingQuestions.filter(q => q.sessionID === curSessId).map(req => (
+                  <QuestionRequestCard
+                    key={req.id}
+                    request={req}
+                    onReply={async (id, answers) => {
+                      try {
+                        let req = pendingQuestions.find(q => q.id === id);
+                        if (!req?._form) {
+                          const latest = await refreshPendingQuestions(curSessId);
+                          req = (Array.isArray(latest) ? latest : []).find(q => q.id === id) || req;
+                        }
+                        if (req?._form && Array.isArray(answers)) {
+                          await oc.replyForm(req._form.sessionID || curSessId, req._form.formID, buildFormAnswer(req._form.fields, answers));
+                          setPendingQuestions(prev => prev.filter(q => q.id !== id));
+                          toast('Answer submitted');
+                          return;
+                        }
+                        const forms = await oc.listForms(curSessId).catch(() => []);
+                        const form = (Array.isArray(forms) ? forms : [])[0];
+                        if (form?.id && Array.isArray(answers)) {
+                          await oc.replyForm(curSessId, form.id, buildFormAnswer(form.fields, answers));
+                          setPendingQuestions(prev => prev.filter(q => q.id !== id && q.id !== form.id));
+                          toast('Answer submitted');
+                          return;
+                        }
+                        await oc.replyQuestion(id, answers, curSessId);
+                        setPendingQuestions(prev => prev.filter(q => q.id !== id));
+                        toast('Answer submitted');
+                      } catch (e) {
+                        console.error('[question] reply failed', e);
+                        toast('Reply failed: ' + e.message);
+                      }
+                    }}
+                  />
+                ))}
+              </div>
+            )}
             <MessageInput
               value={curSessId ? (drafts[curSessId] ?? '') : ''}
               onValueChange={(v) => curSessId && setDrafts(p => ({ ...p, [curSessId]: v }))}

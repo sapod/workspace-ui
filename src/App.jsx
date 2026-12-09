@@ -782,7 +782,7 @@ function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [newProjOpen, setNewProjOpen] = useState(false);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
-  const DEFAULT_SESSION_MODEL = { provider: 'opencode', name: 'beam-free' };
+  const DEFAULT_SESSION_MODEL = { provider: 'opencode', name: 'iceman-free' };
   const [availableModels, setAvailableModels] = useState([]);
   const [selectedModel, setSelectedModel] = useState(DEFAULT_SESSION_MODEL);
   const [workspace, setWorkspace] = useState({ root: '', home: '' });

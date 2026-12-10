@@ -1832,18 +1832,6 @@ async function handleCommitConfirm() {
     });
   }
 
-  async function waitForScriptState(projPath, name, predicate, timeoutMs = 15000) {
-    const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
-      const scripts = await loadProjectScripts(projPath, { silent: true });
-      const s = scripts.find(x => x.name === name);
-      if (s && predicate(s)) return s;
-      await new Promise(r => setTimeout(r, 400));
-    }
-    const scripts = await loadProjectScripts(projPath);
-    return scripts.find(x => x.name === name) || null;
-  }
-
   async function startProjectScript(name) {
     const projPath = curProj?.path;
     if (!projPath) return;
@@ -1853,17 +1841,16 @@ async function handleCommitConfirm() {
       const res = await postJsonAbsolute('/scripts/start', { path: projPath, name });
       if (res?.error) throw new Error(res.error);
       markScriptUsed(projPath, name);
-      await waitForScriptState(
-        projPath,
-        name,
-        s => !!s.running || (s.lastRun?.status === 'failed' && (s.lastRun.finishedAt || 0) >= scriptsSessionStartRef.current),
-      );
     } catch (e) {
       toast(e.message || 'Failed to start script');
-    } finally {
       setScriptPendingState(name, null);
-      await loadProjectScripts(projPath);
+      return;
     }
+    // Give server a moment, then clear pending; polling will keep state updated
+    setTimeout(() => {
+      setScriptPendingState(name, null);
+      loadProjectScripts(projPath);
+    }, 2500);
   }
 
   async function stopProjectScript(name) {
@@ -1874,13 +1861,15 @@ async function handleCommitConfirm() {
     try {
       const res = await postJsonAbsolute('/scripts/stop', { path: projPath, name });
       if (res?.error) throw new Error(res.error);
-      await waitForScriptState(projPath, name, s => !s.running);
     } catch (e) {
       toast(e.message || 'Failed to stop script');
-    } finally {
       setScriptPendingState(name, null);
-      await loadProjectScripts(projPath);
+      return;
     }
+    setTimeout(() => {
+      setScriptPendingState(name, null);
+      loadProjectScripts(projPath);
+    }, 2500);
   }
 
   async function toggleExpand(id) {
@@ -2121,13 +2110,16 @@ async function handleCommitConfirm() {
                           .sort((a, b) => a.name.localeCompare(b.name));
                         const renderRow = (s, keyPrefix = '') => {
                           const pending = scriptPending[s.name];
-                          const showStop = s.running || pending === 'stopping';
+                          const isStarting = pending === 'starting';
+                          const isStopping = pending === 'stopping';
+                          const showStop = s.running || isStopping;
+                          const showSpinner = (isStarting && !s.running) || isStopping;
                           return (
                             <div key={`${keyPrefix}${s.name}`} className="scripts-menu-row">
                               <span className="scripts-menu-name" title={s.command}>{s.name}</span>
                               <div className="scripts-menu-actions">
-                                {s.lastRun?.status === 'success' && !s.running && !pending && <span className="script-last-status success" title="Last run succeeded">✓</span>}
-                                {s.lastRun?.status === 'failed' && !s.running && !pending && (
+                                {s.lastRun?.status === 'success' && !s.running && !showSpinner && <span className="script-last-status success" title="Last run succeeded">✓</span>}
+                                {s.lastRun?.status === 'failed' && !s.running && !showSpinner && (
                                   <button
                                     className="script-last-status failed"
                                     onClick={() => setScriptFailureModal({ name: s.name, ...s.lastRun, output: s.lastRun.output || s.lastRun.error || '' })}
@@ -2137,11 +2129,11 @@ async function handleCommitConfirm() {
                                 )}
                                 <button
                                   className={`scripts-run-btn ${showStop ? 'stop' : 'start'}`}
-                                  disabled={!!pending}
+                                  disabled={showSpinner}
                                   onClick={() => showStop ? stopProjectScript(s.name) : startProjectScript(s.name)}
-                                  title={pending === 'starting' ? `Starting ${s.name}` : pending === 'stopping' ? `Stopping ${s.name}` : showStop ? `Stop ${s.name}` : `Run ${s.name}`}
-                                  aria-label={pending ? `${pending} ${s.name}` : showStop ? `Stop ${s.name}` : `Run ${s.name}`}
-                                >{pending ? <span className="spin scripts-btn-spin" /> : showStop ? '■' : '▶'}</button>
+                                  title={isStarting ? `Starting ${s.name}` : isStopping ? `Stopping ${s.name}` : showStop ? `Stop ${s.name}` : `Run ${s.name}`}
+                                  aria-label={isStarting ? `starting ${s.name}` : isStopping ? `stopping ${s.name}` : showStop ? `Stop ${s.name}` : `Run ${s.name}`}
+                                >{showSpinner ? <span className="spin scripts-btn-spin" /> : showStop ? '■' : '▶'}</button>
                               </div>
                             </div>
                           );

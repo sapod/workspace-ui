@@ -536,22 +536,29 @@ function QuestionRequestCard({ request, onReply }) {
 
 function Thread({ messages, thinking, contextPath, hasProject }) {
   const bot = useRef();
+  const threadRef = useRef();
   const atBottom = useRef(true);
 
   useEffect(() => {
-    if (atBottom.current) {
-      bot.current?.scrollIntoView({ behavior: 'smooth' });
-    }
+    if (!atBottom.current) return;
+    const el = threadRef.current;
+    if (!el) return;
+    // Instant scroll while streaming/updates are frequent to avoid jank
+    requestAnimationFrame(() => {
+      if (!el) return;
+      el.scrollTop = el.scrollHeight;
+      atBottom.current = true;
+    });
   }, [messages, thinking]);
 
   const handleScroll = (e) => {
     const { scrollTop, scrollHeight, clientHeight } = e.target;
-    atBottom.current = scrollHeight - scrollTop - clientHeight < 50;
+    atBottom.current = scrollHeight - scrollTop - clientHeight < 80;
   };
 
   if (messages === null) {
     return (
-      <div className="thread" onScroll={handleScroll}>
+      <div className="thread" ref={threadRef} onScroll={handleScroll}>
         <div className="empty">
           <div className="empty-orb">◈</div>
           {hasProject ? (
@@ -571,7 +578,7 @@ function Thread({ messages, thinking, contextPath, hasProject }) {
   }
 
   return (
-    <div className="thread" onScroll={handleScroll}>
+    <div className="thread" ref={threadRef} onScroll={handleScroll}>
       {contextPath && (
         <div className="ctx-note">
           ⚙ Working directory: <code>{contextPath}</code>
